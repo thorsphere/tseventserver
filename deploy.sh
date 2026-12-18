@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 
-# Copyright (c) 2026 thorsphere.
-# All Rights Reserved. Use is governed by the Functional Source License v1.1
-# (FSL-1.1-ALv2) that can be found in the LICENSE file.
+# Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+#
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+# found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
 
 # Exit immediately if a command exits with a non-zero status
 set -euo pipefail
@@ -21,7 +23,9 @@ gcloud run deploy "$SERVICE_NAME" \
   --project "$PROJECT_ID" \
   --allow-unauthenticated \
   --update-env-vars="GOOGLE_CLOUD_PROJECT=$PROJECT_ID" \
-  --update-secrets="API_TOKEN=tseventserver_api_token:latest"
+  --update-secrets="API_TOKEN=tseventserver_api_token:latest" \
+  --startup-probe="httpGet.path=/events/healthz" \
+  --liveness-probe="httpGet.path=/events/healthz"
 
 echo "Fetching final service URL..."
 SERVICE_URL=$(gcloud run services describe "$SERVICE_NAME" \
