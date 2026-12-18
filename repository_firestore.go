@@ -1,6 +1,9 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
+
 package tseventserver
 
 // Import standard library packages and packages for context management, Firestore client, and custom error handling.
@@ -8,10 +11,10 @@ import (
 	"context" // context for managing request contexts and timeouts
 	"time"    // time for working with time and dates
 
-	"cloud.google.com/go/firestore" 	// firestore for interacting with Google Cloud Firestore
-	"github.com/thorsphere/tserr"   	// tserr for custom error handling
-	"github.com/thorsphere/tstrading"	// tstrading for economic events
-	"google.golang.org/api/iterator" 	// iterator for handling Firestore query results
+	"cloud.google.com/go/firestore"   // firestore for interacting with Google Cloud Firestore
+	"github.com/thorsphere/tserr"     // tserr for custom error handling
+	"github.com/thorsphere/tstrading" // tstrading for economic events
+	"google.golang.org/api/iterator"  // iterator for handling Firestore query results
 )
 
 const (
