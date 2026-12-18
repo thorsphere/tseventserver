@@ -9,21 +9,22 @@
 
 ---
 
-**tseventserver** is a Go package for ingesting and querying economic calendar events.  
-It provides an HTTP API backed by Google Cloud Firestore, with a token‑authenticated  
-retrieval endpoint.
+**tseventserver** is a Go library and a Cloud Run service for ingesting and
+querying economic calendar events. The service uses Google Cloud Firestore
+and requires a bearer token for both ingestion and retrieval.
 
 ---
 
 ## Features
 
-- **Ingestion** – `POST /events/ingest` accepts an array of economic events (JSON) and  
-  upserts them into Firestore.
-- **Retrieval** – `GET /events/retrieve?from=…&to=…` returns events within a time range,  
+- **Ingestion** – `POST /events/ingest` accepts a size-bounded JSON array of economic
+  events (rejecting unknown fields and trailing data) and upserts them into Firestore.
+- **Retrieval** – `GET /events/retrieve?from=…&to=…` returns events within a time range,
   secured by a bearer token.
-- **Google Cloud Firestore** – production‑ready storage with automatic backend  
-  detection via `GOOGLE_CLOUD_PROJECT` and `FIRESTORE_EMULATOR_HOST`.
-- **Tested** – unit tests with high code coverage
+- **Health probe** – `GET` and `HEAD /events/healthz` check the HTTP server
+  without querying Firestore.
+- **Storage** – the Firestore adapter uses the `eventdb` database and the
+  `economic_events` collection. The service also works with the Firestore emulator.
 
 ---
 
@@ -31,12 +32,16 @@ retrieval endpoint.
 
 ### Prerequisites
 
-- **Go 1.26+**
+- **Go 1.27.5** (see [`go.mod`](go.mod))
 - A **Firestore** database (or the **Firestore emulator** for local development)
 - **Docker** (for running the emulator via script)
 - (Optional) **gcloud CLI** for deployment to Cloud Run
 
 ### Local Development with the Firestore Emulator
+
+If a Docker container named `firestore-emulator` already exists, use the
+manual steps with that emulator instead of `run_local.sh` or
+`test_firestore.sh`. Both scripts can remove a container with that name on exit.
 
 **Option A – One‑command runner (recommended)**
 
@@ -47,11 +52,12 @@ the server, and runs a quick smoke test — all in one terminal:
 ./run_local.sh
 ```
 
-Press `Ctrl+C` to stop everything and clean up.
+Press `Ctrl+C` to stop everything and clean up. The runner defaults to
+emulator port `8085` (`EMULATOR_PORT`) and the local-only token `swordfish`.
 
 **Option B – Manual steps**
 
-1. Start the Firestore emulator:
+1. If you don't already have an emulator running, start one:
 
    ```bash
    docker run -d --name firestore-emulator -p 8081:8081 \
@@ -63,57 +69,67 @@ Press `Ctrl+C` to stop everything and clean up.
 
    ```bash
    export FIRESTORE_EMULATOR_HOST=localhost:8081
-   export GOOGLE_CLOUD_PROJECT=demo-project
-   go run ./cmd/main.go
+   export API_TOKEN=swordfish
+  go run ./cmd
    ```
 
-3. In another terminal, run the smoke test against the local server:
+  Adjust the port if your emulator uses a different one. The service defaults
+  to project `demo-project` when using the emulator and `GOOGLE_CLOUD_PROJECT`
+  is unset.
+
+3. In another terminal, run the read-only smoke test with the same token:
 
    ```bash
-   ./smoke_test.sh http://localhost:8080
+  API_BEARER_KEY=swordfish ./smoke_test.sh http://localhost:8080
    ```
 
 > **Note:** The emulator does not persist data between restarts.
 
 ### Build & Run the Binary
 
+With an emulator already listening on port `8081`:
+
 ```bash
-go build -o eventserver ./cmd/main.go
-API_TOKEN=swordfish ./eventserver
+go build -o eventserver ./cmd
+FIRESTORE_EMULATOR_HOST=localhost:8081 API_TOKEN=swordfish ./eventserver
 ```
 
-The server listens on port `8080` by default (`PORT` env var overrides it).
+The server listens on port `8080` by default (`PORT` overrides it). To use
+Google Cloud Firestore instead, unset `FIRESTORE_EMULATOR_HOST`, set
+`GOOGLE_CLOUD_PROJECT` and `API_TOKEN`, and provide Application Default
+Credentials with access to `eventdb`.
+
+### Use as a Go Library
+
+`NewEventServer(repo, token)` returns an `http.Handler` backed by the supplied
+`EventRepository`. The caller manages the HTTP listener and the repository's
+lifetime. See the [Go package documentation](https://pkg.go.dev/github.com/thorsphere/tseventserver)
+for the constructor and interface.
 
 ---
 
 ## Running Tests
 
-The unit tests (nil-pointer checks, event formatting) run without any setup:
+Run the unit tests without Firestore:
 
 ```bash
-go test -v ./...
+go test ./... -run '^(TestNewEventServer|TestServeHTTPNilGuard|TestHealthzHandler|TestIngestHandler|TestRetrieveHandler|TestFirestore(Close|Store|GetByPeriod)Nil[123])$'
 ```
 
-The Firestore integration tests (`TestFirestoreStoreAndGetByPeriod` and
-`TestFirestoreGetByPeriodEmpty`) require a running emulator and will fail with
-clear instructions if one is not found. Use the convenience script to run them:
+Run the full suite against the emulator. **Do not run unfiltered `go test ./...`
+without `FIRESTORE_EMULATOR_HOST`**: if `GOOGLE_CLOUD_PROJECT` is set, the
+integration tests can write to real Firestore.
 
 ```bash
 ./test_firestore.sh
 ```
 
-This starts a Firestore emulator container, runs all tests (including integration), and
-cleans up afterwards. If you prefer to run the emulator manually:
+This starts a Firestore emulator on port `8081`, runs all tests, and removes
+the container afterward. If you already have an emulator running, point the
+suite at its port instead:
 
 ```bash
-docker run -d --name firestore-emulator -p 8081:8081 \
-    google/cloud-sdk:emulators \
-    gcloud beta emulators firestore start --host-port=0.0.0.0:8081
-
-export FIRESTORE_EMULATOR_HOST=localhost:8081
-go test -v ./...
-
-docker rm -f firestore-emulator
+FIRESTORE_EMULATOR_HOST=localhost:8081 GOOGLE_CLOUD_PROJECT=demo-project go test -v ./...
 ```
 
 ---
@@ -122,21 +138,39 @@ docker rm -f firestore-emulator
 
 ### Authentication
 
-Every request requires the `Authorization` header:
+The `/events/ingest` and `/events/retrieve` endpoints require the `Authorization` header:
 
 ```
 Authorization: Bearer <API_TOKEN>
 ```
 
-The token is set via the `API_TOKEN` environment variable.  
-If omitted, the default token is `swordfish` (local development only).
+`API_TOKEN` is required at startup and must satisfy RFC 6750 bearer token syntax.
+The `/events/healthz` probe endpoint is intentionally unauthenticated.
 
 ### Endpoints
 
+#### `GET /events/healthz` (and `HEAD /events/healthz`)
+
+Unauthenticated endpoint used for Cloud Run startup and liveness probes. A
+successful response does not verify Firestore connectivity.
+
+**Responses**
+
+| Status | Meaning |
+|--------|---------|
+| `200`  | Service is healthy (`HEAD` omits the response body) |
+| `405`  | Method not allowed (`Allow: GET, HEAD`) |
+
 #### `POST /events/ingest`
 
-Ingest one or more economic events. Existing events (same time, country, name)
-are updated automatically.
+Ingest economic events. Firestore replaces an existing document when its event
+identity matches:
+
+- With a nonempty `external_uid`, identity is the pair (`external_uid`, `source`).
+- Otherwise, identity is (`time` in UTC at whole-second precision, `country`, `name`).
+
+Ingestion is not atomic: if a write fails, earlier events in the same request
+may already be stored.
 
 **Request body** – JSON array of event objects:
 
@@ -153,9 +187,9 @@ are updated automatically.
     "unit": "K",
     "precision": 1,
     "change": 36.0,
-    "change_pct": 0.15,
+    "change_pct": 15.25,
     "surprise": 92.0,
-    "surprise_pct": 0.51,
+    "surprise_pct": 51.11,
     "impact": 3,
     "source": "Bureau of Labor Statistics"
   }
@@ -164,33 +198,40 @@ are updated automatically.
 
 **Event fields**
 
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `name` | string | yes | Name of the economic event, e.g., "Non-Farm Payrolls", "GDP Growth Rate" |
-| `description` | string | no | Description of the economic event |
-| `time` | string | yes | Date and time of the event in RFC 3339 UTC format |
-| `country` | string | yes | ISO 3166-1 alpha-2 two-letter country code |
-| `currency` | string | no | Currency of the values, e.g., "USD", "EUR" |
-| `actual` | number | no | Actual value released |
-| `estimate` | number | no | Estimated/forecasted value |
-| `previous` | number | no | Previous period's value |
-| `unit` | string | no | Unit of measurement, e.g., "%", "K", "M", "B" |
-| `precision` | int | no | Number of decimal places for rounding |
-| `change` | number | no | Change from previous value |
-| `change_pct` | number | no | Percentage change from previous value |
-| `surprise` | number | no | Difference between actual and estimate |
-| `surprise_pct` | number | no | Percentage surprise relative to estimate |
-| `impact` | int | no | Impact level of the event (1-3) |
-| `source` | string | yes | Source of the data, e.g., "Bureau of Labor Statistics" |
+The server does not enforce required fields on individual events. Supply the
+fields needed for the intended identity to avoid overwriting unrelated events.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `id` | integer | Numeric event ID; not used for Firestore identity |
+| `external_uid` | string | Event ID from the source |
+| `name` | string | Event name, e.g., "Non-Farm Payrolls" |
+| `description` | string | Event description |
+| `time` | string | Release or expected release time in RFC 3339 |
+| `country` | string | ISO 3166-1 alpha-2 country code, e.g., "US" |
+| `currency` | string | Currency code, e.g., "USD" |
+| `actual` | number | Actual value released |
+| `estimate` | number | Forecast value |
+| `previous` | number | Previous period's value |
+| `unit` | string | Unit of measurement, e.g., "%", "K", "M", "B" |
+| `precision` | integer | Number of decimal places for display |
+| `change` | number | Change from previous value |
+| `change_pct` | number | Percentage change from previous value, e.g., `15.25` for 15.25% |
+| `surprise` | number | Difference between actual and estimate |
+| `surprise_pct` | number | Percentage surprise relative to estimate |
+| `impact` | integer | `0` unknown, `1` low, `2` medium, `3` high |
+| `source` | string | Data source, e.g., "Bureau of Labor Statistics" |
 
 **Responses**
 
 | Status | Meaning |
 |--------|---------|
-| `200`  | Events ingested successfully |
-| `400`  | Invalid JSON body |
-| `401`  | Missing or invalid token |
-| `500`  | Storage error |
+| `200`  | `{"message":"Successfully ingested events"}` |
+| `400`  | Invalid JSON body, unknown field, or trailing data |
+| `401`  | Missing or invalid token (`WWW-Authenticate: Bearer`) |
+| `405`  | Method not allowed (`Allow: POST`) |
+| `413`  | Request body exceeds the 1 MiB limit |
+| `500`  | Internal server error (sanitized) |
 
 #### `GET /events/retrieve`
 
@@ -200,10 +241,12 @@ Retrieve events within a time window.
 
 | Param  | Required | Format           | Example                  |
 |--------|----------|------------------|--------------------------|
-| `from` | yes*     | RFC 3339 (UTC)   | `2026-05-01T00:00:00Z`   |
-| `to`   | yes*     | RFC 3339 (UTC)   | `2026-05-31T23:59:59Z`   |
+| `from` | no*      | RFC 3339        | `2026-05-01T00:00:00Z`   |
+| `to`   | no*      | RFC 3339        | `2026-05-31T23:59:59Z`   |
 
-\* When `from` and `to` are omitted the endpoint returns events for the current UTC day.
+\* Supply both bounds together or omit both. Firestore includes both endpoints
+of the range. If omitted, the range runs from the current UTC midnight through
+the next UTC midnight, inclusive.
 
 **Example**
 
@@ -216,10 +259,11 @@ curl -H "Authorization: Bearer swordfish" \
 
 | Status | Meaning |
 |--------|---------|
-| `200`  | JSON array of events (may be empty) |
-| `400`  | Invalid timestamp format |
-| `401`  | Missing or invalid token |
-| `500`  | Storage error |
+| `200`  | JSON array of events (may be empty `[]`) |
+| `400`  | Invalid, partial, or inverted timeframe parameters |
+| `401`  | Missing or invalid token (`WWW-Authenticate: Bearer`) |
+| `405`  | Method not allowed (`Allow: GET`) |
+| `500`  | Internal server error (sanitized) |
 
 ---
 
@@ -227,7 +271,9 @@ curl -H "Authorization: Bearer swordfish" \
 
 ### Prerequisites
 
-- A Firestore database named `eventdb` must exist in your Google Cloud project.
+- Provision a Firestore database named `eventdb` before deploying. The service
+  queries Firestore before it starts listening, and `deploy.sh` does not check
+  the database until after `gcloud run deploy`.
 - The Cloud Run service account must have the **Datastore User** role to read and write to Firestore.
 - Store the API token in Secret Manager as `tseventserver_api_token` in each deployment project. Grant the Cloud Run runtime service account the **Secret Manager Secret Accessor** role on that secret.
 
@@ -236,13 +282,13 @@ curl -H "Authorization: Bearer swordfish" \
 The included `deploy.sh` script handles the complete deployment. It reads
 configuration from environment variables (with sensible defaults for some).
 
-**Required variables**
+**Configuration variables**
 
 | Variable | Purpose |
 |----------|---------|
 | `PROJECT_ID` | Your Google Cloud project ID |
 | `SERVICE_NAME` | Cloud Run service name (e.g., `eventserver`) |
-| `REGION` | (optional) Deployment region, defaults to `us-east4` |
+| `REGION` | Optional deployment region; defaults to `us-east4` |
 
 **Example**
 
@@ -254,8 +300,9 @@ export SERVICE_NAME=eventserver
 
 The script sets `GOOGLE_CLOUD_PROJECT` and binds `API_TOKEN` to
 `tseventserver_api_token:latest` in that project. Cloud Run reads the token
-from Secret Manager when an instance starts. The script also ensures the
-`eventdb` Firestore database exists and prints the service URL.
+from Secret Manager when an instance starts. The service allows public Cloud
+Run invocation and enforces bearer authentication on the event routes.
+The script prints the service URL after deployment.
 
 **Automated deployments** are handled by the GitHub Actions workflow
 (`.github/workflows/deploy.yml`), which uses the same `deploy.sh` script.
