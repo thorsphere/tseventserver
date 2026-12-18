@@ -12,10 +12,11 @@
     },
     "vscode": {
       "extensions": [
-        "golang.go"
+        "golang.go",
+        "googlecloudtools.cloudcode",
+        "GitHub.vscode-github-actions"
       ],
       "settings": {
-        "locale": "en",
         "git.autofetch": true
       }
     }
