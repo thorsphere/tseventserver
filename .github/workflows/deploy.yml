@@ -1,3 +1,9 @@
+# Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+#
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+# found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
+
 name: Deploy App
 
 on:
