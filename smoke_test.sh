@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 
-# Copyright (c) 2026 thorsphere.
-# All Rights Reserved. Use is governed by the Functional Source License v1.1
-# (FSL-1.1-ALv2) that can be found in the LICENSE file.
+# Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+#
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+# found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
 
 # Exit immediately if a command exits with a non-zero status
 set -euo pipefail
@@ -25,51 +27,84 @@ fi
 SERVICE_URL="${1%/}"
 API_BEARER_KEY="${API_BEARER_KEY:-all-your-base-are-belong-to-us}" 
 
-echo -e "Testing against Service URL: $SERVICE_URL\n"
+echo -e "Testing against Service URL: $SERVICE_URL (read-only smoke test)\n"
 
-# 1. SMOKE TEST: POST (Ingest)
-echo "Testing API: POST /events/ingest..."
-POST_STATUS=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$SERVICE_URL/events/ingest" \
-     -H "Content-Type: application/json" \
-     -H "Authorization: Bearer $API_BEARER_KEY" \
-     -d '[
-           {
-             "name": "US Core Inflation Rate",
-             "description": "The core inflation rate measures the average annual inflation rate.",
-             "time": "2026-05-15T12:30:00Z",
-             "country": "US",
-             "actual": 3.1,
-             "estimate": 3.2,
-             "previous": 3.3,
-             "unit": "%",
-             "precision": 1,
-             "change": -0.2,
-             "change_pct": 0.06,
-             "surprise": -0.1,
-             "surprise_pct": 0.03,
-             "impact": 3,
-             "source": "US Bureau of Labor Statistics"
-           }
-         ]')
-
-if [ "$POST_STATUS" -eq 200 ] || [ "$POST_STATUS" -eq 201 ]; then
-    echo "   ↳ Success! HTTP Status: $POST_STATUS"
+# 1. SMOKE TEST: GET & HEAD (Health probe, unauthenticated)
+echo "Testing API: GET /events/healthz..."
+HEALTH_STATUS=$(curl -s -o /dev/null -w "%{http_code}" -X GET "$SERVICE_URL/events/healthz")
+if [ "$HEALTH_STATUS" -eq 200 ]; then
+    echo "   ↳ Success! HTTP Status: $HEALTH_STATUS"
 else
-    echo "   ↳ ❌ Failed! HTTP Status: $POST_STATUS"
+    echo "   ↳ ❌ Failed! HTTP Status: $HEALTH_STATUS"
     exit 1
 fi
 
-# 2. SMOKE TEST: GET (Retrieve)
-echo -e "\nTesting API: GET /events/retrieve..."
-RESPONSE=$(curl -s -X GET "$SERVICE_URL/events/retrieve?from=2026-05-01T00:00:00Z&to=2026-05-31T23:59:59Z" \
+echo "Testing API: HEAD /events/healthz..."
+HEAD_STATUS=$(curl -s -o /dev/null -w "%{http_code}" -I "$SERVICE_URL/events/healthz")
+if [ "$HEAD_STATUS" -eq 200 ]; then
+    echo "   ↳ Success! HTTP Status: $HEAD_STATUS"
+else
+    echo "   ↳ ❌ Failed! HTTP Status: $HEAD_STATUS"
+    exit 1
+fi
+
+# 2. SMOKE TEST: Auth enforcement (unauthenticated request rejected)
+echo -e "\nTesting API: GET /events/retrieve (unauthenticated -> expect 401)..."
+UNAUTH_STATUS=$(curl -s -o /dev/null -w "%{http_code}" -X GET "$SERVICE_URL/events/retrieve")
+if [ "$UNAUTH_STATUS" -eq 401 ]; then
+    echo "   ↳ Success! HTTP Status: $UNAUTH_STATUS"
+else
+    echo "   ↳ ❌ Failed! Expected 401, got HTTP Status: $UNAUTH_STATUS"
+    exit 1
+fi
+
+# 3. SMOKE TEST: POST /events/ingest with empty array (no database writes)
+echo -e "\nTesting API: POST /events/ingest (empty array, no DB write)..."
+INGEST_STATUS=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$SERVICE_URL/events/ingest" \
+     -H "Content-Type: application/json" \
+     -H "Authorization: Bearer $API_BEARER_KEY" \
+     -d '[]')
+if [ "$INGEST_STATUS" -eq 200 ]; then
+    echo "   ↳ Success! HTTP Status: $INGEST_STATUS"
+else
+    echo "   ↳ ❌ Failed! Expected 200, got HTTP Status: $INGEST_STATUS"
+    exit 1
+fi
+
+# 4. SMOKE TEST: POST /events/ingest with invalid JSON (expect 400, no DB write)
+echo -e "\nTesting API: POST /events/ingest (invalid JSON -> expect 400)..."
+BAD_JSON_STATUS=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$SERVICE_URL/events/ingest" \
+     -H "Content-Type: application/json" \
+     -H "Authorization: Bearer $API_BEARER_KEY" \
+     -d '{invalid')
+if [ "$BAD_JSON_STATUS" -eq 400 ]; then
+    echo "   ↳ Success! HTTP Status: $BAD_JSON_STATUS"
+else
+    echo "   ↳ ❌ Failed! Expected 400, got HTTP Status: $BAD_JSON_STATUS"
+    exit 1
+fi
+
+# 5. SMOKE TEST: GET /events/retrieve (verifies auth + live Firestore query)
+echo -e "\nTesting API: GET /events/retrieve (authenticated read)..."
+TMP_BODY=$(mktemp)
+trap 'rm -f "$TMP_BODY"' EXIT
+
+RETRIEVE_STATUS=$(curl -s -o "$TMP_BODY" -w "%{http_code}" -X GET \
+     "$SERVICE_URL/events/retrieve?from=2026-05-01T00:00:00Z&to=2026-05-31T23:59:59Z" \
      -H "Authorization: Bearer $API_BEARER_KEY")
 
-# Verify if valid JSON is returned AND that the array is not empty
-if echo "$RESPONSE" | jq -e 'length > 0' > /dev/null 2>&1; then
-    echo "$RESPONSE" | jq .
-    echo -e "\nSmoke test passed completely!"
+if [ "$RETRIEVE_STATUS" -ne 200 ]; then
+    echo "   ↳ ❌ Failed! Expected 200, got HTTP Status: $RETRIEVE_STATUS"
+    echo "Response was: $(cat "$TMP_BODY")"
+    exit 1
+fi
+
+if jq -e 'type == "array"' "$TMP_BODY" > /dev/null 2>&1; then
+    EVENT_COUNT=$(jq 'length' "$TMP_BODY")
+    echo "   ↳ Success! HTTP Status: $RETRIEVE_STATUS (valid JSON array, $EVENT_COUNT events)"
+    echo -e "\n✅ Read-only smoke test passed completely!"
 else
-    echo "❌ API did not return valid JSON or the event array was empty!"
-    echo "Response was: $RESPONSE"
+    echo "   ↳ ❌ API did not return a valid JSON array!"
+    echo "Response was: $(cat "$TMP_BODY")"
     exit 1
 fi
