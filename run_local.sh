@@ -1,8 +1,10 @@
 #!/bin/bash
 
-# Copyright (c) 2026 thorsphere.
-# All Rights Reserved. Use is governed by the Functional Source License v1.1
-# (FSL-1.1-ALv2) that can be found in the LICENSE file.
+# Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+#
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+# found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
 
 set -euo pipefail
 
@@ -62,7 +64,9 @@ cleanup() {
     fi
     echo "=> Done."
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # ------------------------------------------------------------------
 # Main
@@ -75,6 +79,8 @@ echo "================================================="
 start_emulator
 export FIRESTORE_EMULATOR_HOST="localhost:${EMULATOR_PORT}"
 export GOOGLE_CLOUD_PROJECT="${PROJECT_ID}"
+export PORT
+export API_TOKEN
 
 # 2. Start the microservice (background)
 echo "=> Starting EventServer on port ${PORT}..."
@@ -83,8 +89,7 @@ SERVER_PID=$!
 
 # Wait until the server is reachable
 for i in $(seq 1 15); do
-    if curl -s "${API_URL}/events/retrieve" \
-        -H "Authorization: Bearer ${API_TOKEN}" &> /dev/null; then
+    if curl -fsS "${API_URL}/events/healthz" &> /dev/null; then
         echo "=> Server is ready."
         break
     fi
