@@ -1,174 +1,198 @@
-// Package tseventserver provides the core types and interfaces for economic calendar events,
-// including an HTTP‑based ingestion and retrieval server, and pluggable storage backends
-// (SQLite and Google Cloud Firestore).
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
+
+// Package tseventserver provides an HTTP server for ingesting and retrieving
+// economic calendar events backed by a pluggable storage repository, along with
+// a Google Cloud Firestore adapter.
 //
 // # Key types
 //
-//   - [Event] represents a single economic release (e.g., GDP, CPI) with its actual,
-//     estimate, previous, and impact fields.
-//   - [EventRepository] is the storage interface implemented by [SQLiteEventRepository]
-//     and [FirestoreEventRepository].
+//   - [EventRepository] is the storage interface implemented by [FirestoreEventRepository].
 //   - [EventServer] exposes authenticated HTTP endpoints:
-//     /events/ingest (POST) and /events/retrieve (GET).
+//     /events/ingest (POST), /events/retrieve (GET), and an unauthenticated
+//     /events/healthz (GET, HEAD) probe endpoint.
 //
 // # Typical usage
 //
-// Create a repository, then start the server:
+// Create a repository, construct the server, and run it with lpsrv:
 //
-//	repo, err := tseventserver.NewSQLiteEventRepository("events.db")
+//	repo, err := tseventserver.NewFirestoreEventRepository(ctx, projectID)
 //	// ... error handling ...
 //	defer repo.Close()
-//	api := tseventserver.NewEventServer(repo, "your-api-token")
-//	http.ListenAndServe(":8080", api)
-//
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+//	api, err := tseventserver.NewEventServer(repo, "your-api-token")
+//	// ... error handling ...
+//	err = lpsrv.Run(api, lpsrv.WithName("EventServer"))
 package tseventserver
 
-// Import necessary packages for JSON handling, HTTP server functionality,
-// and custom error and logging utilities from the thorsphere project.
+// Import packages
 import (
-	"encoding/json" // encoding/json for JSON encoding and decoding
-	"fmt"           // fmt for string formatting
-	"net/http"      // net/http for HTTP server and client functionality
-	"time"          // time for handling timestamps and durations
+	"fmt"      // Import the fmt package for formatting combined timestamp parse errors.
+	"net/http" // Import the net/http package for HTTP routing, handlers, and status codes.
+	"time"     // Import the time package for parsing RFC3339 timestamps and UTC day defaults.
 
-	"github.com/thorsphere/tserr" 		// tserr for custom error handling
-	"github.com/thorsphere/tslog" 		// tslog for logging utilities
-	"github.com/thorsphere/tstrading"	// tstrading for economic events
+	"github.com/thorsphere/lpsrv"     // Import the lpsrv package for bearer auth, method guards, strict JSON codecs, and health probes.
+	"github.com/thorsphere/tserr"     // Import the tserr package for structured error construction.
+	"github.com/thorsphere/tstrading" // Import the tstrading package for economic event and period domain types.
 )
 
-// EventServer is a struct that represents the event server responsible for handling event ingestion.
+// The following constants define HTTP route paths, resource names, and request body limits for EventServer.
+const (
+	ingestPath         = "/events/ingest"   // The HTTP route path for ingesting economic events.
+	retrievePath       = "/events/retrieve" // The HTTP route path for retrieving economic events.
+	healthzPath        = "/events/healthz"  // The HTTP route path for liveness and readiness probes.
+	eventResource      = "EventServer"      // The resource identifier reported in method-not-allowed errors.
+	maxIngestBodyBytes = 1 << 20            // The maximum allowed request body size (1 MiB) for event ingestion.
+)
+
+// ingestResponse represents the JSON payload returned after a successful event ingestion request.
+type ingestResponse struct {
+	Message string `json:"message"` // The human-readable confirmation message for the ingestion request.
+}
+
+// EventServer handles HTTP requests for ingesting and retrieving economic events
+// and serving health probes. Construct instances with NewEventServer; the zero
+// value is not usable.
 type EventServer struct {
-	repo EventRepository // EventRepository is an interface that defines methods for storing and retrieving events from a data source.
-	mux  *http.ServeMux  // HTTP request multiplexer to route incoming requests to the appropriate handlers
-	tok  string          // Authentication token for securing the API
-
+	repo EventRepository // The storage backend used to persist and query economic events.
+	mux  *http.ServeMux  // The HTTP request multiplexer routing incoming requests to handlers.
 }
 
-// NewEventServer creates a new instance of EventServer with the provided EventRepository.
-func NewEventServer(repo EventRepository, tok string) *EventServer {
-	// Initialize the EventServer struct with the provided repository and token, and set up the HTTP request multiplexer.
-	s := &EventServer{repo: repo, mux: http.NewServeMux(), tok: tok}
-	// Register the ingestHandler to process events at the "/events/ingest" endpoint.
-	s.mux.HandleFunc("/events/ingest", s.requireAuth(s.ingestHandler))
-	// Register the retrieveHandler to fetch events at the "/events/retrieve" endpoint.
-	s.mux.HandleFunc("/events/retrieve", s.requireAuth(s.retrieveHandler))
-	// Return the fully configured EventServer instance, ready to be started.
-	return s
-}
-
-// requireAuth is a middleware function that wraps HTTP handlers to enforce authentication using a bearer token.
-// It checks the Authorization header of incoming requests against the expected token and returns a 401 Unauthorized response
-// if the token is invalid or missing.
-func (s *EventServer) requireAuth(next http.HandlerFunc) http.HandlerFunc {
-	// Return a new handler function that wraps the original handler with authentication logic.
-	return func(w http.ResponseWriter, r *http.Request) {
-		// Construct the expected Authorization header value using the provided token.
-		expectedHeader := "Bearer " + s.tok
-		// Check if the incoming request's Authorization header matches the expected value.
-		if r.Header.Get("Authorization") != expectedHeader {
-			http.Error(w, "Unauthorized", http.StatusUnauthorized)
-			return
-		}
-		// If the token is valid, call the next handler in the chain to process the request.
-		next(w, r)
+// NewEventServer returns a configured EventServer backed by repo and protected
+// by the RFC 6750 bearer token tok, or an error if repo is nil or tok is invalid.
+func NewEventServer(repo EventRepository, tok string) (*EventServer, error) {
+	// Reject a nil repository before registering handlers.
+	if repo == nil {
+		// Return a nil-parameter error identifying the missing repository.
+		return nil, tserr.NilParam("repo")
 	}
+	// Validate tok against the RFC 6750 bearer token grammar before wiring middleware.
+	if err := lpsrv.ValidateBearerToken(tok); err != nil {
+		// Return the token validation error directly.
+		return nil, err
+	}
+	// Initialize EventServer with the repository and a dedicated request multiplexer.
+	s := &EventServer{repo: repo, mux: http.NewServeMux()}
+	// Register the bearer-authenticated event ingestion endpoint.
+	s.mux.Handle(ingestPath, lpsrv.RequireBearerAuth(tok, http.HandlerFunc(s.ingestHandler)))
+	// Register the bearer-authenticated event retrieval endpoint.
+	s.mux.Handle(retrievePath, lpsrv.RequireBearerAuth(tok, http.HandlerFunc(s.retrieveHandler)))
+	// Register the unauthenticated health probe endpoint for Cloud Run liveness and readiness checks.
+	s.mux.HandleFunc(healthzPath, lpsrv.HealthHandler())
+	// Return the configured EventServer and nil error to indicate success.
+	return s, nil
 }
 
-// ServeHTTP makes EventServer implement the http.Handler interface,
-// allowing it to easily route incoming requests to its internal multiplexer.
-// This handles HTTP requests natively and is especially useful for testing.
+// ServeHTTP dispatches incoming HTTP requests to the internal multiplexer of s.
 func (s *EventServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Guard against a nil receiver or uninitialized multiplexer.
+	if s == nil || s.mux == nil {
+		// Log the server configuration error and return a sanitized 500 response.
+		lpsrv.WriteError(w, http.StatusInternalServerError, tserr.NilPtr())
+		// Stop processing the request.
+		return
+	}
+	// Delegate request routing to the internal HTTP multiplexer.
 	s.mux.ServeHTTP(w, r)
 }
 
-// ingestHandler handles incoming HTTP requests to ingest events.
-// It expects a POST request with a JSON body containing an array of events.
-// The handler decodes the JSON, stores each event in the repository,
-// and returns an appropriate HTTP response based on the success or failure of the operation.
+// ingestHandler decodes a size-bounded JSON array of economic events from POST
+// requests, persists each event in the repository, and writes a JSON confirmation.
 func (s *EventServer) ingestHandler(w http.ResponseWriter, r *http.Request) {
-	// Only allow POST requests for event ingestion
-	if r.Method != http.MethodPost {
-		http.Error(w, tserr.MethodNotAllowed(&tserr.MethodNotAllowedArgs{Method: r.Method, Resource: "EventServer"}).Error(), http.StatusMethodNotAllowed)
+	// Reject requests that do not use HTTP POST and set the RFC 9110 Allow header.
+	if !lpsrv.RequireMethod(w, r, eventResource, http.MethodPost) {
+		// Stop processing after RequireMethod wrote the 405 response.
 		return
 	}
-	// Decode the JSON body into a slice of Event structs.
-	// If there is an error during decoding, return a bad request error.
-	var events []tstrading.Event
-	// Create a new JSON decoder for the request body and decode the JSON into the events slice.
-	decoder := json.NewDecoder(r.Body)
-	// If there is an error during decoding, return a bad request error with the error message.
-	if err := decoder.Decode(&events); err != nil {
-		http.Error(w, tserr.InvalidJson(err).Error(), http.StatusBadRequest)
+	// Decode the bounded JSON array of events, rejecting unknown fields and trailing data.
+	events, status, err := lpsrv.DecodeJSON[[]tstrading.Event](w, r, maxIngestBodyBytes)
+	// Write a 400, 413, or sanitized 500 response when decoding fails.
+	if err != nil {
+		// Delegate error logging and response formatting to lpsrv.
+		lpsrv.WriteError(w, status, err)
+		// Stop processing the invalid ingestion payload.
 		return
 	}
-	// Iterate over the decoded events and store each event in the repository.
-	for _, ev := range events {
-		// Attempt to store the event in the repository. If there is an error,
-		// log the error and continue with the next event.
-		if err := s.repo.Store(r.Context(), &ev); err != nil {
-			tslog.Error(err)
-			// If there is an error storing the event, return a 500 Internal Server Error with a detailed error message.
-			http.Error(w, tserr.Op(&tserr.OpArgs{Op: "repo.Store", Fn: ev.Name, Err: err}).Error(), http.StatusInternalServerError)
+	// Persist each decoded event in the repository.
+	for i := range events {
+		// Attempt to upsert the event using the request context so cancellation propagates.
+		if err := s.repo.Store(r.Context(), &events[i]); err != nil {
+			// Log the storage error and write a sanitized 500 response.
+			lpsrv.WriteError(w, http.StatusInternalServerError, tserr.Op(&tserr.OpArgs{Op: "repo.Store", Fn: events[i].Name, Err: err}))
+			// Stop processing remaining events after a storage failure.
 			return
 		}
 	}
-	// If all events are processed successfully, return a success response.
-	w.WriteHeader(http.StatusOK)
-	// Write a success message to the response body.
-	w.Write([]byte(`{"message": "Successfully ingested events"}`))
-	// Close the request body to free up resources.
-	r.Body.Close()
+	// Write a 200 OK JSON confirmation response.
+	lpsrv.WriteJSON(w, r, http.StatusOK, ingestResponse{Message: "Successfully ingested events"})
 }
 
-// retrieveHandler handles incoming HTTP GET requests to fetch events.
-// It expects query parameters 'from' and 'to' in RFC3339 format.
+// retrieveHandler parses optional RFC3339 from and to query parameters on GET
+// requests, queries the repository for matching events, and writes a JSON array.
 func (s *EventServer) retrieveHandler(w http.ResponseWriter, r *http.Request) {
-	// Only allow GET requests for retrieving events
-	if r.Method != http.MethodGet {
-		http.Error(w, tserr.MethodNotAllowed(&tserr.MethodNotAllowedArgs{Method: r.Method, Resource: "EventServer"}).Error(), http.StatusMethodNotAllowed)
+	// Reject requests that do not use HTTP GET and set the RFC 9110 Allow header.
+	if !lpsrv.RequireMethod(w, r, eventResource, http.MethodGet) {
+		// Stop processing after RequireMethod wrote the 405 response.
 		return
 	}
-	// Extract the 'from' and 'to' timestamp parameters from the URL query string
+	// Extract the optional 'from' and 'to' RFC3339 query parameters.
 	fromStr := r.URL.Query().Get("from")
+	// Extract the optional 'to' RFC3339 query parameter.
 	toStr := r.URL.Query().Get("to")
-	// Initialize a Period pointer to define the time range for the database query
+	// Prepare the query period for the repository lookup.
 	var period *tstrading.Period
-	if fromStr != "" && toStr != "" {
-		// Parse the provided query strings into time.Time objects using RFC3339 format
+	// Validate query parameters: either both bounds are supplied or both are omitted.
+	switch {
+	case fromStr != "" && toStr != "":
+		// Parse the start timestamp using RFC3339 format.
 		from, err1 := time.Parse(time.RFC3339, fromStr)
+		// Parse the end timestamp using RFC3339 format.
 		to, err2 := time.Parse(time.RFC3339, toStr)
-		// If both timestamps are valid, assign them to the period
-		if err1 == nil && err2 == nil {
-			period = &tstrading.Period{From: from, To: to}
-		} else { // If parsing fails for either timestamp, return a 400 Bad Request error
-			http.Error(w, tserr.InvalidTimestampFormat(fmt.Errorf("%w %w", err1, err2)).Error(), http.StatusBadRequest)
+		// Reject the request if either timestamp fails RFC3339 parsing.
+		if err1 != nil || err2 != nil {
+			// Return 400 Bad Request with the structured timestamp format error.
+			lpsrv.WriteError(w, http.StatusBadRequest, tserr.InvalidTimestampFormat(fmt.Errorf("%w %w", err1, err2)))
+			// Stop processing the invalid query parameters.
 			return
 		}
-	} else { // If no specific period is provided, default to retrieving events for the current day
-		now := time.Now()
+		// Reject inverted time ranges where from occurs after to.
+		if from.After(to) {
+			// Return 400 Bad Request describing the invalid period ordering.
+			lpsrv.WriteError(w, http.StatusBadRequest, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "period", Detail: "from must not be after to"}))
+			// Stop processing the inverted time range.
+			return
+		}
+		// Construct the requested query period.
+		period = &tstrading.Period{From: from, To: to}
+	case fromStr != "" || toStr != "":
+		// Reject partial time ranges where only one bound was supplied.
+		lpsrv.WriteError(w, http.StatusBadRequest, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "period", Detail: "both from and to query parameters must be provided together"}))
+		// Stop processing the incomplete query parameters.
+		return
+	default:
+		// Default to the current UTC day when no time bounds are supplied.
+		now := time.Now().UTC()
+		// Compute midnight UTC for the current day.
 		startOfDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+		// Build the 24-hour UTC period starting at midnight.
 		period = &tstrading.Period{From: startOfDay, To: startOfDay.AddDate(0, 0, 1)}
 	}
-	// Fetch the economic events from the repository for the determined time period
+	// Query the repository for events within the resolved period.
 	events, err := s.repo.GetByPeriod(r.Context(), period)
-	// Handle any unexpected database or repository errors by returning a 500 status
+	// Return a sanitized 500 response if the repository lookup fails.
 	if err != nil {
-		tslog.Error(err)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		// Log the repository error and write a sanitized 500 response.
+		lpsrv.WriteError(w, http.StatusInternalServerError, tserr.Op(&tserr.OpArgs{Op: "repo.GetByPeriod", Fn: eventResource, Err: err}))
+		// Stop processing after the storage failure.
 		return
 	}
-	// Buffer the entire JSON in memory first
-	jsonBytes, err := json.Marshal(events)
-	if err != nil {
-		tslog.Error(err)
-		// Safe to send http.Error because no headers have been sent yet!
-		http.Error(w, tserr.Op(&tserr.OpArgs{Op: "json.Marshal", Fn: "events", Err: err}).Error(), http.StatusInternalServerError)
-		return
+	// Normalize a nil slice to an empty slice so the JSON response is [] rather than null.
+	if events == nil {
+		// Allocate an empty non-nil slice for consistent JSON array encoding.
+		events = []tstrading.Event{}
 	}
-	// Now send the headers and the buffered bytes
-	w.Header().Set("Content-Type", "application/json")
-	w.Write(jsonBytes)
+	// Marshal and write the events slice as a 200 OK JSON response.
+	lpsrv.WriteJSON(w, r, http.StatusOK, events)
 }
