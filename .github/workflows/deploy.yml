@@ -43,13 +43,11 @@ jobs:
 
     # Run the deployment script (deploy.sh). The script itself does not
     # handle authentication – that has already been done in the earlier steps.
-    # PROJECT_ID and API_BEARER_KEY are passed from GitHub variables/secrets.
     - name: Run Deployment Script
       env:
         PROJECT_ID: ${{ vars.GOOGLE_PROJECT_ID }}
         SERVICE_NAME: ${{ vars.GOOGLE_SERVICE_NAME }}
         REGION: ${{ vars.GOOGLE_REGION }}
-        API_BEARER_KEY: ${{ secrets.API_BEARER_KEY }}
       run: |
         chmod +x ./deploy.sh
         ./deploy.sh
@@ -85,13 +83,11 @@ jobs:
 
     # Run the deployment script (deploy.sh). The script itself does not
     # handle authentication – that has already been done in the earlier steps.
-    # PROJECT_ID and API_BEARER_KEY are passed from GitHub variables/secrets.
     - name: Run Deployment Script
       env:
         PROJECT_ID: ${{ vars.GOOGLE_PROJECT_ID }}
         SERVICE_NAME: ${{ vars.GOOGLE_SERVICE_NAME }}
         REGION: ${{ vars.GOOGLE_REGION }}
-        API_BEARER_KEY: ${{ secrets.API_BEARER_KEY }}
       run: |
         chmod +x ./deploy.sh
         ./deploy.sh
