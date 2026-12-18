@@ -8,10 +8,9 @@
 set -euo pipefail
 
 # 1. CONFIGURATION
-: "${PROJECT_ID?Must set PROJECT_ID}"
-: "${SERVICE_NAME?Must set SERVICE_NAME}"
+: "${PROJECT_ID:?Must set PROJECT_ID}"
+: "${SERVICE_NAME:?Must set SERVICE_NAME}"
 REGION="${REGION:-us-east4}"
-API_BEARER_KEY="${API_BEARER_KEY:-your-super-secret-api-token}" 
 
 echo "Starting deployment for '$SERVICE_NAME' in region '$REGION'..."
 
@@ -21,14 +20,14 @@ gcloud run deploy "$SERVICE_NAME" \
   --region "$REGION" \
   --project "$PROJECT_ID" \
   --allow-unauthenticated \
-  --set-env-vars="GOOGLE_CLOUD_PROJECT=$PROJECT_ID,API_TOKEN=$API_BEARER_KEY"
+  --update-env-vars="GOOGLE_CLOUD_PROJECT=$PROJECT_ID" \
+  --update-secrets="API_TOKEN=tseventserver_api_token:latest"
 
 echo "Fetching final service URL..."
-# Using the grep/awk workaround to safely extract the URL
 SERVICE_URL=$(gcloud run services describe "$SERVICE_NAME" \
   --region "$REGION" \
   --project "$PROJECT_ID" \
-  | grep -E "^URL:" | awk '{print $2}')
+  --format='value(status.url)')
 
 # Ensure Firestore database exists (idempotent operation)
 echo "Ensuring Firestore database 'eventdb' exists..."
@@ -46,6 +45,5 @@ fi
 echo -e "\n✅ Deployment successful! Service URL is: $SERVICE_URL\n"
 
 # 3. NEXT STEPS
-echo "To run the smoke test against this deployment, use the following command:"
-echo "export API_BEARER_KEY=\"$API_BEARER_KEY\""
+echo "Set API_BEARER_KEY privately to the deployed token before running the smoke test:"
 echo "./smoke_test.sh \"$SERVICE_URL\""
