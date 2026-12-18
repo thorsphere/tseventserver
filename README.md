@@ -229,6 +229,7 @@ curl -H "Authorization: Bearer swordfish" \
 
 - A Firestore database named `eventdb` must exist in your Google Cloud project.
 - The Cloud Run service account must have the **Datastore User** role to read and write to Firestore.
+- Store the API token in Secret Manager as `tseventserver_api_token` in each deployment project. Grant the Cloud Run runtime service account the **Secret Manager Secret Accessor** role on that secret.
 
 ### Deploy
 
@@ -241,7 +242,6 @@ configuration from environment variables (with sensible defaults for some).
 |----------|---------|
 | `PROJECT_ID` | Your Google Cloud project ID |
 | `SERVICE_NAME` | Cloud Run service name (e.g., `eventserver`) |
-| `API_BEARER_KEY` | The token used to secure your API (set via `API_TOKEN` on the server) |
 | `REGION` | (optional) Deployment region, defaults to `us-east4` |
 
 **Example**
@@ -249,18 +249,20 @@ configuration from environment variables (with sensible defaults for some).
 ```bash
 export PROJECT_ID=thorsphere-trading-stg
 export SERVICE_NAME=eventserver
-export API_BEARER_KEY=your-super-secret-token
 ./deploy.sh
 ```
 
-The script sets `GOOGLE_CLOUD_PROJECT` and `API_TOKEN` automatically,
-ensures the `eventdb` Firestore database exists, and prints the service URL
-at the end.
+The script sets `GOOGLE_CLOUD_PROJECT` and binds `API_TOKEN` to
+`tseventserver_api_token:latest` in that project. Cloud Run reads the token
+from Secret Manager when an instance starts. The script also ensures the
+`eventdb` Firestore database exists and prints the service URL.
 
 **Automated deployments** are handled by the GitHub Actions workflow
 (`.github/workflows/deploy.yml`), which uses the same `deploy.sh` script.
+No GitHub Actions variable or secret is needed for the API token.
 
-Once deployed, verify with the smoke test:
+Once deployed, set `API_BEARER_KEY` privately to the deployed token value
+(not the Secret Manager reference), then run the smoke test:
 
 ```bash
 ./smoke_test.sh https://your-service.run.app
@@ -295,21 +297,15 @@ it is available in two places:
 
 ## ⚖️ License & Commercial Usage
 
-Copyright (c) 2026 thorsphere. All rights reserved.
+Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
 
-This project is licensed under the **Functional Source License v1.1 (FSL-1.1-ALv2)**. 
-
-* The use, modification, and redistribution of this Go package is completely free for private, educational, non-commercial, and internal purposes. 
-* If you are a company or institution looking to use this package in a commercial product, service, or business environment, you must secure a commercial license.
-* Each version of this software automatically converts to the fully open-source Apache License, Version 2.0 on the second anniversary of its release.
-
-For full details, please see the [LICENSE](LICENSE.md) file.
+This project is publicly available under the [PolyForm Noncommercial License 1.0.0](LICENSE.md) (`PolyForm-Noncommercial-1.0.0`). That license permits noncommercial purposes and certain uses by qualifying organizations. If your intended use is not permitted by the public license, contact thorsphere for a separate license.
 
 ### 💼 Commercial Licensing & Inquiries
 
-To purchase a commercial license or discuss support options, please reach out directly:
+To purchase a commercial license or discuss custom terms, please reach out directly:
 
-* 📩 **Contact:** business at thorsphere dot com
-* 💬 **Response Time:** Usually within a couple of business days.
+- 📩 **Contact:** business at thorsphere dot com
+- 💬 **Response Time:** Usually within a couple of business days.
 
 *Please include your company name and a brief overview of your use case so I can provide the right licensing details.*
